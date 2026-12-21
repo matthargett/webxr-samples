@@ -166,15 +166,25 @@ export class WebXRSampleApp {
     });
   }
 
-  onUpdateXRLayer(session) {
-    const gl = this.gl;
-    const useMultiview = !!(session.isImmersive && this.options.useMultiview &&
-        this.renderer.multiviewExtension);
-    const renderer = new Renderer(gl, useMultiview, useMultiview);
+  _ensureRenderer(useMultiview) {
+    // Replacing the renderer reloads every glTF asset. A new XR layer
+    // can use the same renderer when the context and view mode match.
+    if (this.renderer.gl === this.gl && !!this.renderer.multiview === useMultiview) {
+      return;
+    }
+
+    const renderer = new Renderer(this.gl, useMultiview, useMultiview);
     renderer.globalLightDir = this.renderer.globalLightDir;
     renderer.globalLightColor = this.renderer.globalLightColor;
     this.renderer = renderer;
     this.scene.setRenderer(renderer);
+  }
+
+  onUpdateXRLayer(session) {
+    const gl = this.gl;
+    const useMultiview = !!(session.isImmersive && this.options.useMultiview &&
+        this.renderer.multiviewExtension);
+    this._ensureRenderer(useMultiview);
 
     let layer;
     if (useMultiview) {
@@ -212,8 +222,7 @@ export class WebXRSampleApp {
     if (session == this.xrButton.session) {
       this.xrButton.setSession(null);
     }
-    this.renderer = new Renderer(this.gl);
-    this.scene.setRenderer(this.renderer);
+    this._ensureRenderer(false);
   }
 
   // Override to customize frame handling
