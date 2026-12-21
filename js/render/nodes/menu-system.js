@@ -75,8 +75,8 @@ export class MenuSystem {
     for (let source of frame.session.inputSources) {
       let gamepad = source.gamepad;
       if (gamepad) {
-        let pose = frame.getPose(source.gripSpace, refSpace);
-        if (gamepad.buttons[4].pressed) {
+        if (source.gripSpace && gamepad.buttons[4]?.pressed) {
+          let pose = frame.getPose(source.gripSpace, refSpace);
           if (pose) {
             let pos = pose.transform.position;
             let rot = pose.transform.orientation;
