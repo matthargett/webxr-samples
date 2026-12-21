@@ -231,12 +231,14 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
       let pose = frame.getViewerPose(xrRefSpace);
       xrSession.requestAnimationFrame(onXRFrame);
 
-      if (eqrtLayer && (eqrtVideoNeedsUpdate || eqrtLayer.needsRedraw)) {
+      if (eqrtLayer && eqrtVideoElement.readyState >= eqrtVideoElement.HAVE_CURRENT_DATA &&
+          (eqrtVideoNeedsUpdate || eqrtLayer.needsRedraw)) {
         eqrtVideoNeedsUpdate = false;
-        let glayer = xrGLFactory.getSubImage(eqrtLayer, frame);
+        // Both eyes share one texture in the packed video layouts. Request
+        // a valid eye and upload the complete video frame to that texture.
+        const eye = eqrtLayer.layout === 'mono' ? 'none' : 'left';
+        let glayer = xrGLFactory.getSubImage(eqrtLayer, frame, eye);
 
-        // TEXTURE_CUBE_MAP expects the Y to be flipped for the faces and it already
-        // is flipped in our texture image.
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
         gl.bindTexture(gl.TEXTURE_2D, glayer.colorTexture);
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, eqrtVideoWidth, eqrtVideoHeight, gl.RGBA, gl.UNSIGNED_BYTE, eqrtVideoElement);
@@ -245,7 +247,9 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
       let force_mono = false;
       for (let source of xrSession.inputSources) {
-        force_mono |= buttonPressedThisFrame(source.gamepad, 4);
+        if (source.gamepad) {
+          force_mono |= buttonPressedThisFrame(source.gamepad, 4);
+        }
       }
       eqrtLayer.forceMonoPresentation = force_mono;
 
