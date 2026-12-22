@@ -827,6 +827,12 @@ export class Renderer {
         gl.getExtension('OVR_multiview2');
 
     this._multiview = options.multiview && this._mv_ext;
+    // Portable stereo uses a single wide projection texture. The same
+    // program draws the inline preview without rebuilding scene assets.
+    this.packedStereo = !!options.packedStereo && !this._mv_ext;
+    if (this.packedStereo && (options.useDepth || options.motionVectorPass)) {
+      throw Error('Packed stereo supports the color pass only');
+    }
     this._multisampledMultiview = options.multisampledMultiview;
     this._useDepth = options.useDepth;
     this._motionVectorPass = options.motionVectorPass;
@@ -971,6 +977,17 @@ export class Renderer {
       this._gl.viewport(vp.x, vp.y, vp.width, vp.height);
     }
 
+    if (this.packedStereo && views.length > 1) {
+      const [left, right] = views.map(v => v.viewport);
+      if (views.length !== 2 || !left || !right ||
+          views[0].eyeIndex !== 0 || views[1].eyeIndex !== 1 ||
+          left.x + left.width !== right.x || left.width !== right.width ||
+          left.y !== right.y || left.height !== right.height) {
+        throw Error('Packed stereo requires adjacent left/right viewports');
+      }
+      gl.viewport(left.x, left.y, left.width * 2, left.height);
+    }
+
     // Get the positions of the 'camera' for each view matrix.
     for (let i = 0; i < views.length; ++i) {
       if (this._cameraPositions.length <= i) {
@@ -1034,7 +1051,16 @@ export class Renderer {
           gl.uniform3fv(program.uniform.LIGHT_COLOR, this._globalLightColor);
         }
 
-        if (views.length == 1) {
+        if (this.packedStereo) {
+          const [left, right = left] = views;
+          gl.uniformMatrix4fv(program.uniform.LEFT_PROJECTION_MATRIX, false, left.projectionMatrix);
+          gl.uniformMatrix4fv(program.uniform.RIGHT_PROJECTION_MATRIX, false, right.projectionMatrix);
+          gl.uniformMatrix4fv(program.uniform.LEFT_VIEW_MATRIX, false, left.viewMatrix);
+          gl.uniformMatrix4fv(program.uniform.RIGHT_VIEW_MATRIX, false, right.viewMatrix);
+          gl.uniform1f(program.uniform.splitX, views.length > 1 ? right.viewport.x : -1);
+          if (program.uniform.leftCamera) gl.uniform3fv(program.uniform.leftCamera, this._cameraPositions[0]);
+          if (program.uniform.rightCamera) gl.uniform3fv(program.uniform.rightCamera, this._cameraPositions[views.length - 1]);
+        } else if (views.length == 1) {
           gl.uniformMatrix4fv(program.uniform.PROJECTION_MATRIX, false, views[0].projectionMatrix);
           gl.uniformMatrix4fv(program.uniform.VIEW_MATRIX, false, views[0].viewMatrix);
           if (this._motionVectorPass) {
@@ -1071,7 +1097,7 @@ export class Renderer {
 
       for (let i = 0; i < views.length; ++i) {
         let view = views[i];
-        if (views.length > 1) {
+        if (views.length > 1 && !this.packedStereo) {
           if (view.viewport) {
             let vp = view.viewport;
             gl.viewport(vp.x, vp.y, vp.width, vp.height);
@@ -1150,14 +1176,21 @@ export class Renderer {
           }
           gl.uniformMatrix4fv(program.uniform.MODEL_MATRIX, false, instance.worldMatrix);
 
-          if (primitive._indexBuffer) {
+          if (this.packedStereo && views.length === 2) {
+            if (primitive._indexBuffer) {
+              gl.drawElementsInstanced(primitive._mode, primitive._elementCount,
+                  primitive._indexType, primitive._indexByteOffset, 2);
+            } else {
+              gl.drawArraysInstanced(primitive._mode, 0, primitive._elementCount, 2);
+            }
+          } else if (primitive._indexBuffer) {
             gl.drawElements(primitive._mode, primitive._elementCount,
                 primitive._indexType, primitive._indexByteOffset);
           } else {
             gl.drawArrays(primitive._mode, 0, primitive._elementCount);
           }
         }
-        if (this.multiview) {
+        if (this.multiview || this.packedStereo) {
           break;
         }
       }
@@ -1311,7 +1344,28 @@ export class Renderer {
       return this._programCache[key];
     } else {
       let fullVertexSource = vertexSource;
-      if (this._motionVectorPass) {
+      if (this.packedStereo) {
+        // Materials that use the eye index or camera position need the
+        // instance's value, including skybox UVs and PBR specular vectors.
+        fullVertexSource = vertexSource
+            .replace('uniform vec3 CAMERA_POSITION;', 'uniform vec3 leftCamera, rightCamera;')
+            .replaceAll('CAMERA_POSITION', '(gl_InstanceID == 0 ? leftCamera : rightCamera)')
+            .replace('uniform int EYE_INDEX;', '')
+            .replaceAll('EYE_INDEX', 'gl_InstanceID');
+        fullVertexSource += `
+uniform mat4 LEFT_PROJECTION_MATRIX, LEFT_VIEW_MATRIX, RIGHT_PROJECTION_MATRIX, RIGHT_VIEW_MATRIX, MODEL_MATRIX;
+uniform highp float splitX;
+flat out highp int packedEye;
+void main() {
+  packedEye = gl_InstanceID;
+  gl_Position = vertex_main(packedEye == 0 ? LEFT_PROJECTION_MATRIX : RIGHT_PROJECTION_MATRIX,
+                            packedEye == 0 ? LEFT_VIEW_MATRIX : RIGHT_VIEW_MATRIX, MODEL_MATRIX);
+  if (splitX >= 0.0) {
+    gl_Position.x = 0.5 * (gl_Position.x + (packedEye == 0 ? -gl_Position.w : gl_Position.w));
+  }
+}
+`;
+      } else if (this._motionVectorPass) {
         if (positionOnlyMotionVector) {
           // Motion vectors only need current and previous clip-space positions;
           // opted-in mesh materials can skip their full color-pass vertex work.
@@ -1334,7 +1388,18 @@ export class Renderer {
 
       let fullFragmentSource = fragPrecisionHeader + fragmentSource;
 
-      if (this._motionVectorPass) {
+      if (this.packedStereo) {
+        // Eye frusta now share a viewport. Clip at the internal seam too.
+        fullFragmentSource += `
+uniform highp float splitX;
+flat in highp int packedEye;
+out vec4 color;
+void main() {
+  if (splitX >= 0.0 && ((gl_FragCoord.x < splitX) != (packedEye == 0))) discard;
+  color = fragment_main();
+}
+`;
+      } else if (this._motionVectorPass) {
         // Motion-vector shaders provide their own fragment entry point.
       } else if (this._useDepth) {
         fullFragmentSource += this.multiview ? FRAGMENT_SHADER_MULTI_DEPTH_ENTRY : FRAGMENT_SHADER_DEPTH_ENTRY;

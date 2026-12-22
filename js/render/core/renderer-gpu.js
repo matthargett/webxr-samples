@@ -426,11 +426,12 @@ export class GPURenderer {
     this._colorFormat = colorFormat || 'rgba8unorm';
     this._depthFormat = 'depth24plus';
     this._sampleCount = options.sampleCount > 1 ? 4 : 1;
-    this._viewInstancing = !!options.viewInstancing;
+    this.packedStereo = !!options.packedStereo && !options.viewInstancing;
+    this._viewInstancing = !!options.viewInstancing || this.packedStereo;
     this._viewInstancingWgslEnable =
         options.viewInstancingWgslEnable || 'view_instancing';
     this._transientMsaaAttachments =
-        !this._viewInstancing ||
+        !this._viewInstancing || this.packedStereo ||
         !!getSupportedGPUFeature(
             device.features,
             MULTISAMPLED_ARRAY_TEXTURE_FEATURES);
@@ -755,6 +756,31 @@ export class GPURenderer {
       wgslSource = applyViewInstancingToWgsl(
           wgslSource,
           this._viewInstancingWgslEnable);
+      if (this.packedStereo) {
+        // Reuse the sample's stereo uniforms and materials. Each instance
+        // transforms into its own half of the viewport. Clip the inside
+        // edge after shading so texture derivatives remain well-defined.
+        wgslSource = wgslSource
+            .replace(/^enable [^;]+;\n/, '')
+            .replace('@builtin(view_index)', '@builtin(instance_index)')
+            .replace('struct VertexOutput {', `struct VertexOutput {
+  @location(7) @interpolate(flat) packedEye: u32,`)
+            .replace('return output;', `output.packedEye = viewIndex;
+  output.position.x = 0.5 * (output.position.x +
+      select(-output.position.w, output.position.w, viewIndex == 1u));
+  return output;`)
+            .replace('@fragment\nfn fs_main(input: VertexOutput) -> @location(0) vec4f',
+                     'fn shade(input: VertexOutput) -> vec4f');
+        wgslSource += `
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4f {
+  let color = shade(input);
+  let splitX = frame.cameraPositions[0].w;
+  if ((input.position.x < splitX) != (input.packedEye == 0u)) { discard; }
+  return color;
+}
+`;
+      }
     }
 
     let module = this._device.createShaderModule({
@@ -982,6 +1008,11 @@ export class GPURenderer {
       this._cameraPositions[i][2] = p.z;
     }
 
+    if (this.packedStereo) {
+      this._drawPackedStereo(views);
+      return;
+    }
+
     if (this._viewInstancing) {
       this._drawViewInstanced(views);
       return;
@@ -1014,6 +1045,7 @@ export class GPURenderer {
       frameData.set(views[i].viewMatrix, 64 + i * 16);
       frameData.set(this._cameraPositions[i], 96 + i * 4);
     }
+    if (this.packedStereo) frameData[99] = views[0].viewport.width;
     frameData.set(this._globalLightDir, 104);
     frameData.set(this._globalLightColor, 108);
     this._device.queue.writeBuffer(frameUniform.buffer, 0, frameData);
@@ -1111,6 +1143,66 @@ export class GPURenderer {
     if (encodedPass) {
       this._device.queue.submit([commandEncoder.finish()]);
     }
+  }
+
+  // This fallback only needs standard instance_index. The render pass
+  // itself uses one layer, even when the XR binding returns two slices.
+  releasePackedStereo() {
+    this._packedColor?.destroy();
+    this._packedColor = null;
+    for (const attachment of [...this._msaaColorAttachments, ...this._msaaDepthAttachments]) {
+      attachment?.texture.destroy();
+    }
+    this._msaaColorAttachments.length = this._msaaDepthAttachments.length = 0;
+  }
+
+  _drawPackedStereo(views) {
+    const [left, right] = views;
+    if (views.length !== 2 || left.eye !== 'left' || right.eye !== 'right' ||
+        left.xrColor !== right.xrColor || left.xrSlice === right.xrSlice ||
+        left.viewport.width !== right.viewport.width ||
+        left.viewport.height !== right.viewport.height) {
+      throw Error('Expected a pair of XR color slices');
+    }
+    const {width, height} = left.viewport;
+    if (!this._packedColor || this._packedColor.width !== width * 2 ||
+        this._packedColor.height !== height) {
+      this.releasePackedStereo();
+      this._packedColor = this._device.createTexture({
+        size: [width * 2, height], format: this._colorFormat,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+      });
+      this._packedView = this._packedColor.createView();
+    }
+    const msaa = this._sampleCount > 1;
+    const color = msaa ? this._getMsaaAttachment(
+        this._msaaColorAttachments, 0, width * 2, height, this._colorFormat).view :
+        this._packedView;
+    const depth = this._getMsaaAttachment(
+        this._msaaDepthAttachments, 0, width * 2, height, this._depthFormat).view;
+    const uniform = this._getFrameUniform(0);
+    this._writeViewInstancingFrameUniform(views, uniform);
+    const encoder = this._device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{
+        view: color, resolveTarget: msaa ? this._packedView : undefined,
+        loadOp: 'clear', storeOp: msaa ? 'discard' : 'store',
+        clearValue: {r:0, g:0, b:0, a:0},
+      }],
+      depthStencilAttachment: {
+        view: depth, depthLoadOp: 'clear', depthClearValue: 1, depthStoreOp: 'discard',
+      },
+    });
+    pass.setBindGroup(0, uniform.bindGroup);
+    this._encodeRenderPrimitives(pass);
+    pass.end();
+    for (const [i, eye] of views.entries()) {
+      encoder.copyTextureToTexture(
+          {texture: this._packedColor, origin: [i * width, 0, 0]},
+          {texture: eye.xrColor, origin: [eye.viewport.x, eye.viewport.y, eye.xrSlice]},
+          [width, height, 1]);
+    }
+    this._device.queue.submit([encoder.finish()]);
   }
 
   _drawViewInstanced(views) {
@@ -1234,9 +1326,9 @@ export class GPURenderer {
         passEncoder.setBindGroup(1, modelUniform.bindGroup);
 
         if (indexed) {
-          passEncoder.drawIndexed(primitive._elementCount);
+          passEncoder.drawIndexed(primitive._elementCount, this.packedStereo ? 2 : 1);
         } else {
-          passEncoder.draw(primitive._elementCount);
+          passEncoder.draw(primitive._elementCount, this.packedStereo ? 2 : 1);
         }
       }
     }

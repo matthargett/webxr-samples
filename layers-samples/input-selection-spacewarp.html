@@ -75,6 +75,8 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
       }
 
       // XR globals.
+      const packedRequested = new URLSearchParams(window.location.search).get('packed') === '1';
+      let packedStereo = false;
       let useSpaceWarp = document.getElementById('use_space_warp');
       let useMultiview = document.getElementById('use_multiview');
       let doAntialias = document.getElementById('do_antialias');
@@ -925,6 +927,11 @@ vec4 fragment_main() {
           navigator.xr.isSessionSupported('immersive-vr').then((supported) => {
             immersiveVrSupported = supported;
             spaceWarpCapabilities = testSpaceWarpCompatibility();
+            packedStereo = packedRequested && !spaceWarpCapabilities.multiview;
+            if (packedStereo) {
+              useSpaceWarp.checked = false;
+              useSpaceWarp.disabled = true;
+            }
             updateFeatureControls();
           });
 
@@ -1004,7 +1011,7 @@ vec4 fragment_main() {
         }
 
         doAntialias.disabled =
-            !spaceWarpCapabilities.msaa ||
+            packedStereo || !spaceWarpCapabilities.msaa ||
             (useMultiview.checked && !spaceWarpCapabilities.multiviewMsaa);
         if (doAntialias.disabled) {
           doAntialias.checked = false;
@@ -1020,6 +1027,7 @@ vec4 fragment_main() {
               (spaceWarpCapabilities.compatible ?
                 'Projection-layer Space Warp path is available.' :
                 'Projection-layer Space Warp path needs WebGL2 and renderable half-float color targets.') :
+              packedStereo ? 'Using instanced packed stereo without Space Warp or MSAA.' :
               'Space Warp disabled; projection-layer color path only.';
 
         if (xrButton) {
@@ -1117,6 +1125,7 @@ vec4 fragment_main() {
               enableMultiview && enableMsaa && spaceWarpCapabilities.multiviewMsaa;
 
           renderer = new Renderer(gl, {
+            packedStereo,
             multiview: enableMultiview,
             multisampledMultiview: enableMultiviewMsaa
           });
@@ -1146,7 +1155,7 @@ vec4 fragment_main() {
           xrMotionFramebuffer = spaceWarpEnabled ? gl.createFramebuffer() : null;
           xrGLFactory = new XRWebGLBinding(session, gl);
           const layerInit = {
-            textureType: 'texture-array',
+            textureType: packedStereo ? 'texture' : 'texture-array',
             colorFormat: gl.RGBA8,
             clearOnAccess: false
           };
@@ -1873,6 +1882,26 @@ void main() {
         }
 
         const layer = session.renderState.layers[0];
+        if (renderer.packedStereo) {
+          let viewsTexture;
+          const views = pose.views.map(view => {
+            const sub = xrGLFactory.getViewSubImage(layer, view);
+            if (!viewsTexture) viewsTexture = sub.colorTexture;
+            if (viewsTexture !== sub.colorTexture) throw Error('Not a packed XR projection');
+            return createRenderView(session, view, sub, sub.viewport);
+          });
+          const vp = views[0].viewport;
+          const depth = ensureColorDepthRenderbuffer(vp.width * 2, vp.height);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, colorFramebuffer);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, viewsTexture, 0);
+          gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+          if (!checkDrawFramebuffer('packed color')) return;
+          gl.disable(gl.SCISSOR_TEST);
+          gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+          scene.drawViewArray(views);
+          discardFramebufferDepth(colorFramebuffer);
+          return;
+        }
         const multiview = !!renderer.multiview;
         const views = [];
 

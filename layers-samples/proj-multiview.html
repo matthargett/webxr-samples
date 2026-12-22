@@ -79,6 +79,8 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     let is_multisampled_supported = false;
     let samples = 1;
     let mv_ext = null;
+    const packedRequested = new URLSearchParams(window.location.search).get('packed') === '1';
+    let packedStereo = false;
     let depthStencilTex = null;
 
     scene.addNode(new CubeSeaNode({ imageUrl: '../media/textures/cube-sea.png' }));
@@ -94,12 +96,18 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
       if (navigator.xr) {
         navigator.xr.isSessionSupported('immersive-vr').then((supported) => {
           let mvCompat = testMultiViewCompatibility();
-          if (!mvCompat) {
+          packedStereo = packedRequested && !mvCompat;
+          if (packedStereo) {
+            document.querySelector('#mv-status').textContent =
+                'Using instanced packed stereo (WebGL2, single sample).';
+            do_antialias.checked = false;
+            do_antialias.disabled = true;
+          } else if (!mvCompat) {
             document.querySelector('#mv-status').textContent = "❌ - Multiview Unsupported";
           } else {
             document.querySelector('#mv-status').textContent = "✔️- Multiview Supported";
           }
-          xrButton.enabled = supported && mvCompat;
+          xrButton.enabled = supported && (mvCompat || packedStereo);
         });
 
         navigator.xr.requestSession('inline').then(onSessionStarted);
@@ -179,12 +187,13 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
       initGL();
 
       if (session.isImmersive) {
-        renderer = new Renderer(gl, true /* multiview */, do_antialias.checked);
+        renderer = packedStereo ? new Renderer(gl, {packedStereo: true}) :
+            new Renderer(gl, true /* multiview */, do_antialias.checked);
 
         xrFramebuffer = gl.createFramebuffer();
         xrGLFactory = new XRWebGLBinding(session, gl);
         let layer = xrGLFactory.createProjectionLayer({
-          textureType: "texture-array",
+          textureType: packedStereo ? "texture" : "texture-array",
           depthFormat: do_stencil_buffer.checked ? gl.DEPTH24_STENCIL8 : gl.DEPTH_COMPONENT24
         });
         session.updateRenderState({ layers: [layer] });
