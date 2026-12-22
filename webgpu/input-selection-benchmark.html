@@ -415,6 +415,7 @@ fn main(@builtin(global_invocation_id) globalId: vec3u) {
 
       let webgpuStatus = document.getElementById('webgpu_status');
       let webgpuCanvas = document.getElementById('webgpu_canvas');
+      const packedRequested = new URLSearchParams(window.location.search).get('packed') === '1';
       let useSpaceWarp = document.getElementById('use_space_warp');
       let useMultiview = document.getElementById('use_multiview');
       let doAntialias = document.getElementById('do_antialias');
@@ -765,6 +766,7 @@ fn main(@builtin(global_invocation_id) globalId: vec3u) {
         constructor(device) {
           this.device = device;
           this.primitives = [];
+          this.activePrimitives = this.primitives;
           this.paramData = new Float32Array(8);
           this.elapsedTime = 0;
           this.lastUpdateTimestamp = 0;
@@ -848,8 +850,15 @@ fn main(@builtin(global_invocation_id) globalId: vec3u) {
           return primitive;
         }
 
+        // Shapes share meshes. Update each visible mesh exactly once, keeping
+        // one clock so newly activated shapes resume at the current phase.
+        setActiveShapes(definitions, count) {
+          const active = new Set(definitions.slice(0, count).map(s => s.primitive));
+          this.activePrimitives = this.primitives.filter((_, i) => active.has(i));
+        }
+
         update() {
-          if (!this.primitives.length) {
+          if (!this.activePrimitives.length) {
             return;
           }
 
@@ -861,7 +870,7 @@ fn main(@builtin(global_invocation_id) globalId: vec3u) {
           }
           this.lastUpdateTimestamp = timestamp;
 
-          for (let primitive of this.primitives) {
+          for (let primitive of this.activePrimitives) {
             this.paramData[0] = this.elapsedTime;
             this.paramData[1] = primitive.vertexCount;
             this.paramData[2] = RIPPLE_AMPLITUDE;
@@ -879,7 +888,7 @@ fn main(@builtin(global_invocation_id) globalId: vec3u) {
           const commandEncoder = this.device.createCommandEncoder();
           const passEncoder = commandEncoder.beginComputePass();
           passEncoder.setPipeline(this.pipeline);
-          for (let primitive of this.primitives) {
+          for (let primitive of this.activePrimitives) {
             passEncoder.setBindGroup(0, primitive.bindGroup);
             passEncoder.dispatchWorkgroups(
                 Math.ceil(primitive.vertexCount / RIPPLE_WORKGROUP_SIZE));
@@ -950,6 +959,8 @@ fn main(@builtin(global_invocation_id) globalId: vec3u) {
       function applyShapeCountToShapes(count) {
         applyShapeCountToShapeList(shapes, count);
         applyShapeCountToShapeList(motionShapes, count);
+        rippleAnimator?.setActiveShapes(SHAPE_DEFINITIONS, count);
+        motionRippleAnimator?.setActiveShapes(SHAPE_DEFINITIONS, count);
       }
 
       function syncShapeCount() {
@@ -1706,6 +1717,8 @@ fn main(@builtin(global_invocation_id) globalId: vec3u) {
             viewInstancingEnabled && canUseViewInstancing();
         renderer = new GPURenderer(device, colorFormat, {
           sampleCount: doAntialias.checked ? 4 : 1,
+          // The canvas preview still draws one view.
+          packedStereo: !!binding && usePackedStereo(),
           viewInstancing: enableViewInstancing,
           viewInstancingWgslEnable:
               webgpuCapabilities.viewInstancing?.wgslEnable,
@@ -1735,6 +1748,10 @@ fn main(@builtin(global_invocation_id) globalId: vec3u) {
         lasers = [];
         activeLasers = 0;
         syncShapeCount();
+      }
+
+      function usePackedStereo() {
+        return packedRequested && !canUseViewInstancing() && !spaceWarpEnabled;
       }
 
       function canUseViewInstancing() {
@@ -1937,12 +1954,14 @@ fn main(@builtin(global_invocation_id) globalId: vec3u) {
           webgpuStatus.textContent = canEnter ?
               (canMultiview ?
                 'WebGPU XR support detected. Multiview support detected.' :
+                packedRequested ? 'Using instanced packed stereo without Space Warp.' :
                 'WebGPU XR support detected.') :
               'WebGPU XR support was not detected.';
         }
 
         const sessionActive = !!(xrButton && xrButton.session);
-        useSpaceWarp.disabled = !!benchmarkState || sessionActive;
+        useSpaceWarp.disabled = !!benchmarkState || sessionActive ||
+            (packedRequested && !canMultiview);
         useMultiview.disabled =
             !!benchmarkState || sessionActive || !canMultiview;
         if (!canMultiview) {
@@ -2067,6 +2086,11 @@ fn main(@builtin(global_invocation_id) globalId: vec3u) {
         if (spaceWarpEnabled || viewInstancingEnabled) {
           layerInit.textureType = 'texture-array';
         }
+        if (usePackedStereo()) {
+          // Resolve once to a wide target and copy the two halves to the
+          // XR color slices in the same command buffer as the draw.
+          layerInit.textureUsage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST;
+        }
         layer = binding.createProjectionLayer(layerInit);
 
         session.updateRenderState({ layers: [layer] });
@@ -2107,6 +2131,7 @@ fn main(@builtin(global_invocation_id) globalId: vec3u) {
         xrColorDepthWidth = 0;
         xrColorDepthHeight = 0;
         xrColorDepthLayers = 0;
+        if (renderer?.packedStereo) renderer.releasePackedStereo();
         renderer = null;
         motionRenderer = null;
         scene = null;
@@ -2406,6 +2431,19 @@ fn main(@builtin(global_invocation_id) globalId: vec3u) {
 
       function drawXRFrame(frame, pose) {
         if (!pose || !scene) {
+          return;
+        }
+
+        if (renderer.packedStereo) {
+          const views = pose.views.map(view => {
+            const sub = binding.getViewSubImage(layer, view);
+            const renderView = new WebXRGPUView(view, sub, null, null);
+            renderView.xrColor = sub.colorTexture;
+            renderView.xrSlice = sub.getViewDescriptor().baseArrayLayer ?? 0;
+            applyBenchmarkViewOverrides(frame, renderView);
+            return renderView;
+          });
+          scene.drawViewArray(views);
           return;
         }
 

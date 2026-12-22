@@ -218,11 +218,17 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
         gl.bindTexture(gl.TEXTURE_2D, null);
       }
 
-      let force_mono = false;
-      for (let source of xrSession.inputSources) {
-        force_mono |= buttonPressedThisFrame(source.gamepad, 0);
+      // The first frame can arrive before the cylinder image has loaded.
+      if (cyldLayer) {
+        let force_mono = false;
+        for (let source of xrSession.inputSources) {
+          if (source.gamepad && buttonPressedThisFrame(source.gamepad, 0)) {
+            force_mono = true;
+            break;
+          }
+        }
+        cyldLayer.forceMonoPresentation = force_mono;
       }
-      cyldLayer.forceMonoPresentation = force_mono;
 
       if (pose) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, xrFramebuffer);
