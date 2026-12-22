@@ -765,6 +765,7 @@ fn main(@builtin(global_invocation_id) globalId: vec3u) {
         constructor(device) {
           this.device = device;
           this.primitives = [];
+          this.activePrimitives = this.primitives;
           this.paramData = new Float32Array(8);
           this.elapsedTime = 0;
           this.lastUpdateTimestamp = 0;
@@ -848,8 +849,15 @@ fn main(@builtin(global_invocation_id) globalId: vec3u) {
           return primitive;
         }
 
+        // Shapes share meshes. Update each visible mesh exactly once, keeping
+        // one clock so newly activated shapes resume at the current phase.
+        setActiveShapes(definitions, count) {
+          const active = new Set(definitions.slice(0, count).map(s => s.primitive));
+          this.activePrimitives = this.primitives.filter((_, i) => active.has(i));
+        }
+
         update() {
-          if (!this.primitives.length) {
+          if (!this.activePrimitives.length) {
             return;
           }
 
@@ -861,7 +869,7 @@ fn main(@builtin(global_invocation_id) globalId: vec3u) {
           }
           this.lastUpdateTimestamp = timestamp;
 
-          for (let primitive of this.primitives) {
+          for (let primitive of this.activePrimitives) {
             this.paramData[0] = this.elapsedTime;
             this.paramData[1] = primitive.vertexCount;
             this.paramData[2] = RIPPLE_AMPLITUDE;
@@ -879,7 +887,7 @@ fn main(@builtin(global_invocation_id) globalId: vec3u) {
           const commandEncoder = this.device.createCommandEncoder();
           const passEncoder = commandEncoder.beginComputePass();
           passEncoder.setPipeline(this.pipeline);
-          for (let primitive of this.primitives) {
+          for (let primitive of this.activePrimitives) {
             passEncoder.setBindGroup(0, primitive.bindGroup);
             passEncoder.dispatchWorkgroups(
                 Math.ceil(primitive.vertexCount / RIPPLE_WORKGROUP_SIZE));
@@ -950,6 +958,8 @@ fn main(@builtin(global_invocation_id) globalId: vec3u) {
       function applyShapeCountToShapes(count) {
         applyShapeCountToShapeList(shapes, count);
         applyShapeCountToShapeList(motionShapes, count);
+        rippleAnimator?.setActiveShapes(SHAPE_DEFINITIONS, count);
+        motionRippleAnimator?.setActiveShapes(SHAPE_DEFINITIONS, count);
       }
 
       function syncShapeCount() {
