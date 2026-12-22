@@ -33,7 +33,8 @@ export class WebXRSampleApp {
       immersiveMode: options.immersiveMode || 'immersive-vr',
       referenceSpace: options.referenceSpace || 'local',
       defaultInputHandling: 'defaultInputHandling' in options ? options.defaultInputHandling : true,
-      useMultiview: options.useMultiview || false
+      useMultiview: options.useMultiview || false,
+      packedStereo: !!options.packedStereo
     };
 
     this.gl = null;
@@ -112,7 +113,8 @@ export class WebXRSampleApp {
         onResize();
       }
 
-      this.renderer = new Renderer(this.gl);
+      this.renderer = this.options.packedStereo ?
+          new Renderer(this.gl, {packedStereo: true}) : new Renderer(this.gl);
       this.scene.setRenderer(this.renderer);
     }
   }
@@ -173,7 +175,9 @@ export class WebXRSampleApp {
       return;
     }
 
-    const renderer = new Renderer(this.gl, useMultiview, useMultiview);
+    const renderer = this.options.packedStereo && !useMultiview ?
+        new Renderer(this.gl, {packedStereo: true}) :
+        new Renderer(this.gl, useMultiview, useMultiview);
     renderer.globalLightDir = this.renderer.globalLightDir;
     renderer.globalLightColor = this.renderer.globalLightColor;
     this.renderer = renderer;

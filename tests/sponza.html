@@ -73,6 +73,10 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
           // Check the extension on the context used for rendering.
           do_multiview.disabled = !this.renderer.multiviewExtension;
+          if (this.renderer.packedStereo) {
+            document.querySelector('label[for="do_multiview"]').textContent =
+                'Using instanced packed stereo (WebGL2)';
+          }
           if (do_multiview.disabled) {
             do_multiview.checked = false;
           }
@@ -84,6 +88,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
       };
 
       let app = new CustomWebXRSampleApp({
+        packedStereo: new URLSearchParams(window.location.search).get('packed') === '1',
         referenceSpace: 'local-floor'
       });
       document.querySelector('header').appendChild(app.xrButton.domElement);
